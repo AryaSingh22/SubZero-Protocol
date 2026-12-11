@@ -51,6 +51,8 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
     mapping(address => uint256[]) public userSubscriptionIds;
     mapping(uint256 => uint256[]) public planSubscriptionIds;
     mapping(address => bool) public authorizedRelayers;
+    // When a subscription's unpaid charge first came due (0 while payments are up to date)
+    mapping(uint256 => uint256) public paymentFailingSince;
     
     uint256 public nextPlanId;
     uint256 public nextSubscriptionId;
@@ -95,6 +97,7 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
     event PlanUpdated(uint256 indexed planId, bool isActive);
     event RelayerAuthorized(address indexed relayer, bool authorized);
     event PlatformFeeUpdated(uint256 newFeePercentage, address newRecipient);
+    event PaymentFailed(uint256 indexed subscriptionId, string reason, uint256 retryAt);
 
     modifier onlyAuthorizedRelayer() {
         require(authorizedRelayers[msg.sender] || msg.sender == owner(), "SubscriptionManager: unauthorized relayer");
@@ -261,6 +264,7 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
             subscription.lastChargedTime = block.timestamp;
             subscription.nextBillingTime = block.timestamp + plan.billingInterval;
             subscription.totalPayments++;
+            delete paymentFailingSince[subscriptionId];
 
             emit Charged(subscriptionId, subscription.subscriber, plan.price, platformFee, block.timestamp);
         } catch {
@@ -469,6 +473,7 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
             subscription.lastChargedTime = block.timestamp;
             subscription.nextBillingTime = block.timestamp + plan.billingInterval;
             subscription.totalPayments++;
+            delete paymentFailingSince[subscriptionId];
 
             emit Charged(subscriptionId, subscription.subscriber, plan.price, platformFee, block.timestamp);
         } catch {
@@ -484,8 +489,17 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
     function _handleFailedPayment(uint256 subscriptionId, string memory reason) internal {
         UserSubscription storage subscription = userSubscriptions[subscriptionId];
         
+        // Remember when the unpaid charge first came due. nextBillingTime moves
+        // forward on every retry, so it can't be used to measure the grace period.
+        uint256 failingSince = paymentFailingSince[subscriptionId];
+        if (failingSince == 0) {
+            failingSince = subscription.nextBillingTime;
+            paymentFailingSince[subscriptionId] = failingSince;
+        }
+
         // If grace period has passed, cancel subscription
-        if (block.timestamp >= subscription.nextBillingTime + gracePeriod) {
+        if (block.timestamp >= failingSince + gracePeriod) {
+            delete paymentFailingSince[subscriptionId];
             subscription.isActive = false;
             subscriptionPlans[subscription.planId].currentSubscriptions--;
             
@@ -494,6 +508,7 @@ contract SubscriptionManager is Ownable, ReentrancyGuard, Pausable {
         // Otherwise, extend next billing time by 1 day for retry
         else {
             subscription.nextBillingTime = block.timestamp + 1 days;
+            emit PaymentFailed(subscriptionId, reason, subscription.nextBillingTime);
         }
     }
 }

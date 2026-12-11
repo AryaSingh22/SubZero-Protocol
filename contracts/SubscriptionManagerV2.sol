@@ -82,6 +82,8 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
     mapping(address => bool) public authorizedRelayers;
     mapping(address => bool) public automationKeepers; // Gelato/Chainlink keepers
     mapping(address => TokenInfo) public supportedTokens;
+    // When a subscription's unpaid charge first came due (0 while payments are up to date)
+    mapping(uint256 => uint256) public paymentFailingSince;
     
     uint256 public nextPlanId;
     uint256 public nextSubscriptionId;
@@ -144,6 +146,7 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
     event PlatformFeeUpdated(uint256 newFeePercentage, address newRecipient);
     event TrialStarted(uint256 indexed subscriptionId, uint256 trialEndTime);
     event TrialEnded(uint256 indexed subscriptionId, bool converted);
+    event PaymentFailed(uint256 indexed subscriptionId, string reason, uint256 retryAt);
 
     modifier onlyAuthorizedRelayer() {
         require(authorizedRelayers[msg.sender] || msg.sender == owner(), "SubscriptionManagerV2: unauthorized relayer");
@@ -392,67 +395,9 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
             "SubscriptionManagerV2: billing not due"
         );
 
-        SubscriptionPlan storage plan = subscriptionPlans[subscription.planId];
-        require(plan.isActive, "SubscriptionManagerV2: plan not active");
+        require(subscriptionPlans[subscription.planId].isActive, "SubscriptionManagerV2: plan not active");
 
-        // Handle trial period end
-        if (subscription.isTrialActive && block.timestamp >= subscription.trialEndTime) {
-            subscription.isTrialActive = false;
-            emit TrialEnded(subscriptionId, true); // Converted to paid
-        }
-
-        SmartWallet wallet = SmartWallet(payable(subscription.subscriber));
-        
-        // Check if wallet has sufficient approval
-        uint256 approval = wallet.getSubscriptionApproval(plan.paymentToken, address(this));
-        if (approval < plan.price) {
-            _handleFailedPayment(subscriptionId, "insufficient approval");
-            return;
-        }
-
-        // Check if wallet has sufficient balance
-        IERC20 token = IERC20(plan.paymentToken);
-        uint256 balance = token.balanceOf(subscription.subscriber);
-        if (balance < plan.price) {
-            _handleFailedPayment(subscriptionId, "insufficient balance");
-            return;
-        }
-
-        // Calculate platform fee
-        uint256 platformFee = (plan.price * platformFeePercentage) / 10000;
-        uint256 beneficiaryAmount = plan.price - platformFee;
-
-        try wallet.executeSubscriptionPayment(plan.paymentToken, plan.beneficiary, beneficiaryAmount) {
-            // Transfer platform fee if any
-            if (platformFee > 0) {
-                wallet.executeSubscriptionPayment(plan.paymentToken, platformFeeRecipient, platformFee);
-            }
-
-            // Update subscription
-            subscription.lastChargedTime = block.timestamp;
-            uint256 billingInterval = getBillingInterval(plan.billingFrequency, plan.customInterval);
-            subscription.nextBillingTime = block.timestamp + billingInterval;
-            subscription.totalPayments++;
-            subscription.totalAmountPaid += plan.price;
-
-            // Update plan revenue
-            plan.totalRevenue += plan.price;
-            
-            // Update global revenue
-            totalRevenue += plan.price;
-
-            emit Charged(
-                subscriptionId, 
-                subscription.subscriber, 
-                plan.paymentToken,
-                plan.price, 
-                platformFee, 
-                block.timestamp,
-                subscription.totalPayments
-            );
-        } catch {
-            _handleFailedPayment(subscriptionId, "transfer failed");
-        }
+        _chargeSubscriberInternal(subscriptionId);
     }
 
     /**
@@ -824,6 +769,9 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
             subscription.totalPayments++;
             subscription.totalAmountPaid += plan.price;
 
+            // Payments are up to date again
+            delete paymentFailingSince[subscriptionId];
+
             // Update plan revenue
             plan.totalRevenue += plan.price;
             totalRevenue += plan.price;
@@ -851,8 +799,17 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
         UserSubscription storage subscription = userSubscriptions[subscriptionId];
         SubscriptionPlan storage plan = subscriptionPlans[subscription.planId];
         
+        // Remember when the unpaid charge first came due. nextBillingTime moves
+        // forward on every retry, so it can't be used to measure the grace period.
+        uint256 failingSince = paymentFailingSince[subscriptionId];
+        if (failingSince == 0) {
+            failingSince = subscription.nextBillingTime;
+            paymentFailingSince[subscriptionId] = failingSince;
+        }
+
         // If grace period has passed, cancel subscription
-        if (block.timestamp >= subscription.nextBillingTime + gracePeriod) {
+        if (block.timestamp >= failingSince + gracePeriod) {
+            delete paymentFailingSince[subscriptionId];
             subscription.isActive = false;
             plan.currentSubscriptions--;
             plan.churnCount++;
@@ -870,6 +827,7 @@ contract SubscriptionManagerV2 is Ownable, ReentrancyGuard, Pausable {
         // Otherwise, extend next billing time by 1 day for retry
         else {
             subscription.nextBillingTime = block.timestamp + 1 days;
+            emit PaymentFailed(subscriptionId, reason, subscription.nextBillingTime);
         }
     }
 }
