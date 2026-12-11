@@ -95,25 +95,46 @@ contract SmartWallet is EIP712, Ownable, ReentrancyGuard {
         emit WalletInitialized(_owner, _entryPoint);
     }
 
+    /// @dev ERC-4337 return value for a bad signature
+    uint256 internal constant SIG_VALIDATION_FAILED = 1;
+
     /**
-     * @dev Validate signature for ERC-4337 UserOperation
+     * @dev Validate signature for ERC-4337 UserOperation and pay the EntryPoint the
+     *      gas prefund it asks for. Without that payment the EntryPoint rejects every
+     *      operation from a wallet that has no deposit there.
      * @param userOp The user operation to validate
      * @param userOpHash Hash of the user operation
-     * @return validationData Validation result (0 for success)
+     * @param missingAccountFunds Amount the EntryPoint needs from this wallet to cover gas
+     * @return validationData 0 for a valid signature, 1 otherwise
      */
     function validateUserOp(
         IEntryPoint.UserOperation calldata userOp,
         bytes32 userOpHash,
-        uint256 /* missingAccountFunds */
+        uint256 missingAccountFunds
     ) external onlyEntryPoint returns (uint256 validationData) {
+        validationData = _validateSignature(userOp, userOpHash);
+        _payPrefund(missingAccountFunds);
+    }
+
+    /// @dev A malformed signature counts as invalid instead of reverting, as ERC-4337 asks
+    function _validateSignature(
+        IEntryPoint.UserOperation calldata userOp,
+        bytes32 userOpHash
+    ) internal view returns (uint256) {
         bytes32 hash = userOpHash.toEthSignedMessageHash();
-        address signer = hash.recover(userOp.signature);
-        
-        if (signer != owner()) {
-            return 1; // Invalid signature
+        (address signer, ECDSA.RecoverError err) = hash.tryRecover(userOp.signature);
+        if (err != ECDSA.RecoverError.NoError || signer != owner()) {
+            return SIG_VALIDATION_FAILED;
         }
-        
-        return 0; // Valid signature
+        return 0;
+    }
+
+    function _payPrefund(uint256 missingAccountFunds) internal {
+        if (missingAccountFunds != 0) {
+            (bool success, ) = payable(msg.sender).call{value: missingAccountFunds, gas: type(uint256).max}("");
+            // The EntryPoint checks the deposit itself and fails the operation if it's short
+            (success);
+        }
     }
 
     /**
@@ -283,7 +304,8 @@ contract SmartWallet is EIP712, Ownable, ReentrancyGuard {
      */
     function withdraw(address token, uint256 amount) external onlyOwner {
         if (token == address(0)) {
-            payable(owner()).transfer(amount);
+            (bool success, ) = payable(owner()).call{value: amount}("");
+            require(success, "SmartWallet: ETH transfer failed");
         } else {
             IERC20(token).safeTransfer(owner(), amount);
         }
